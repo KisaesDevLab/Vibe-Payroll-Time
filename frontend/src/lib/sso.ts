@@ -1,5 +1,6 @@
 // Copyright 2026 Kisaes LLC
 // SPDX-License-Identifier: MIT
+import { LOGIN_ERROR_IDP_UNREACHABLE, loginErrorFromSearch } from '@kisaesdevlab/vibe-auth/react';
 import type { AuthUser } from '@vibept/shared';
 import { apiFetch } from './api';
 import { authStore } from './auth-store';
@@ -60,6 +61,21 @@ export function decodeJwtClaims(token: string): { exp?: number; sid?: string } |
  *  across refreshes: the server carries `sid` through token rotation. */
 export function isSsoSession(accessToken: string | undefined): boolean {
   return !!accessToken && typeof decodeJwtClaims(accessToken)?.sid === 'string';
+}
+
+/**
+ * When single sign-on cannot begin, GET /auth/oidc/start sends the browser
+ * back to /firm with `?vibe_auth_error=<code>` (vibe-auth 1.0.30) instead
+ * of answering 503. The firm page shows this message once; nothing on that
+ * page starts SSO by itself, so the flag cannot cause a loop. Null when
+ * the query carries no flag. Pure, so it is tested.
+ */
+export function ssoStartErrorMessage(search: string | URLSearchParams): string | null {
+  const code = loginErrorFromSearch(search);
+  if (!code) return null;
+  return code === LOGIN_ERROR_IDP_UNREACHABLE
+    ? "The firm's sign-in service could not be reached, so single sign-on is unavailable right now. Try again in a minute."
+    : 'Single sign-on could not start. Please try again.';
 }
 
 let handoffError: string | null = null;

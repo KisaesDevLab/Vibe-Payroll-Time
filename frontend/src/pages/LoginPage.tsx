@@ -1,6 +1,6 @@
 // Copyright 2026 Kisaes LLC
 // SPDX-License-Identifier: MIT
-import { LoginPanel } from '@kisaesdevlab/vibe-auth/react';
+import { LOGIN_ERROR_PARAM, LoginPanel } from '@kisaesdevlab/vibe-auth/react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import type {
   AuthResponse,
@@ -9,7 +9,7 @@ import type {
   MagicLinkRequest,
 } from '@vibept/shared';
 import { useEffect, useState } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Button } from '../components/Button';
 import { FormField } from '../components/FormField';
 import { useApplianceName } from '../hooks/useApplianceName';
@@ -17,7 +17,7 @@ import { ApiError, apiFetch } from '../lib/api';
 import { authStore } from '../lib/auth-store';
 import { storeReturnTo } from '../lib/return-to';
 import { takeSessionEndReason } from '../lib/session-end';
-import { SSO_BASE_PATH, takeSsoHandoffError } from '../lib/sso';
+import { SSO_BASE_PATH, ssoStartErrorMessage, takeSsoHandoffError } from '../lib/sso';
 
 /**
  * Unified sign-in page. Three paths, all optional:
@@ -66,7 +66,24 @@ export const FIRM_LOGIN_PATH = '/firm';
 export function LoginPage({ variant = 'standard' }: { variant?: LoginVariant }) {
   const breakglass = variant === 'breakglass';
   const location = useLocation();
+  const navigate = useNavigate();
   const [ssoError] = useState(takeSsoHandoffError);
+  // SSO could not start (the identity provider did not answer): the start
+  // route sent the browser back here with ?vibe_auth_error=. Read it once,
+  // then drop it from the address bar so a reload or a copied link does
+  // not repeat a stale message. Shown in our own alert box, so the panel
+  // is told not to render it again (loginError={null} below).
+  const [ssoStartError] = useState(() => ssoStartErrorMessage(location.search));
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (!params.has(LOGIN_ERROR_PARAM)) return;
+    params.delete(LOGIN_ERROR_PARAM);
+    const search = params.toString();
+    navigate(
+      { pathname: location.pathname, search: search ? `?${search}` : '', hash: location.hash },
+      { replace: true, state: location.state },
+    );
+  }, [location.search, location.pathname, location.hash, location.state, navigate]);
   // Why the server ended the last session (sign-in turned off), if it did.
   const [sessionEndReason] = useState(takeSessionEndReason);
 
@@ -313,6 +330,14 @@ export function LoginPage({ variant = 'standard' }: { variant?: LoginVariant }) 
           {ssoError}
         </div>
       )}
+      {ssoStartError && (
+        <div
+          role="alert"
+          className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700"
+        >
+          {ssoStartError}
+        </div>
+      )}
       {sessionEndReason && (
         <div
           role="alert"
@@ -332,6 +357,7 @@ export function LoginPage({ variant = 'standard' }: { variant?: LoginVariant }) 
           // hand-off fails, and it is where the person started.
           returnTo={`${SSO_BASE_PATH}${FIRM_LOGIN_PATH}`}
           breakglass={breakglass}
+          loginError={null}
           classNames={{
             root: 'flex flex-col gap-6',
             button:

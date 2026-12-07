@@ -22,7 +22,7 @@
  * Skipped when Postgres isn't reachable.
  */
 import crypto from 'node:crypto';
-import type { AddressInfo } from 'node:net';
+import { createServer, type AddressInfo } from 'node:net';
 import {
   breakglassEnsure,
   breakglassStatus,
@@ -130,6 +130,17 @@ async function configure(mode: 'local' | 'both' | 'oidc_only'): Promise<void> {
   process.env.VIBE_OIDC_PUBLIC_URL = `${baseUrl}${PREFIX}`;
   _resetVibeAuth();
   await startVibeAuth();
+}
+
+/** An issuer on a local port nothing listens on: bound, then closed, so
+ *  the connection is refused at once (a low fixed port would be refused
+ *  by fetch itself, which is a different failure). */
+async function deadIssuer(): Promise<string> {
+  const s = createServer();
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+  const { port } = s.address() as AddressInfo;
+  await new Promise<void>((r) => s.close(() => r()));
+  return `http://127.0.0.1:${port}/application/o/vibe-payroll/`;
 }
 
 async function ensureBreakglass(): Promise<string> {
@@ -420,6 +431,24 @@ describe.skipIf(!dbReachable)('single sign-on (Vibe Auth)', () => {
     it('SSO start is refused while the mode is local', async () => {
       await configure('local');
       expect((await app('/auth/oidc/start')).status).toBe(409);
+    });
+
+    it('IdP down: start sends the browser back to /firm with the flag, not a 503 (vibe-auth 1.0.30)', async () => {
+      await configure('both');
+      process.env.VIBE_OIDC_ISSUER = await deadIssuer();
+      _resetVibeAuth();
+      await startVibeAuth();
+      const start = await app(`/auth/oidc/start?return_to=${encodeURIComponent(`${PREFIX}/firm`)}`);
+      expect(start.status).toBe(302);
+      // The login path carries the SPA prefix, as every browser-facing path must.
+      expect(start.location).toBe(`${PREFIX}/firm?vibe_auth_error=idp_unreachable`);
+      const status = await app('/auth/status');
+      expect(status.json).toMatchObject({
+        mode: 'both',
+        oidc: { enabled: true, reachable: false },
+      });
+      // Local sign-in stays open in `both`.
+      expect(status.json).toMatchObject({ localLoginVisible: true });
     });
   });
 
