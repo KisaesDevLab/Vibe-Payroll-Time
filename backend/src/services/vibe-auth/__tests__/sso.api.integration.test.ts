@@ -1141,6 +1141,49 @@ describe.skipIf(!dbReachable)('single sign-on (Vibe Auth)', () => {
       });
       expect(refresh.status).toBe(401);
     });
+
+    // The access token is a stateless JWT; signing out must still kill it
+    // at once rather than leave it working until it expires (15 minutes).
+    it('sign-out (POST /auth/logout, as the SPA does) rejects the old access token at once', async () => {
+      const mia = person('mia', ['vibe-manager']);
+      const session = await ssoLogin(mia);
+      // Another device of the same person: a separate session.
+      const other = await ssoLogin(mia);
+      const me = (bearer: string) => app('/api/v1/auth/me', { bearer });
+      expect((await me(session.accessToken)).status).toBe(200);
+
+      const out = await app('/api/v1/auth/logout', {
+        method: 'POST',
+        bearer: session.accessToken,
+        body: { refreshToken: session.refreshToken },
+      });
+      expect(out.status).toBe(200);
+
+      expect((await me(session.accessToken)).status).toBe(401);
+      const refresh = await app('/api/v1/auth/refresh', {
+        method: 'POST',
+        body: { refreshToken: session.refreshToken },
+      });
+      expect(refresh.status).toBe(401);
+      // The SPA's follow-up GET /auth/oidc/logout?local=1 with the same
+      // token still lands on the sign-in page.
+      const sso = await app('/auth/oidc/logout?local=1', { bearer: session.accessToken });
+      expect(sso.status).toBe(302);
+      expect(sso.location).toBe(`${PREFIX}/firm`);
+
+      // Only that session ends: the other device and a fresh sign-in
+      // (in the same second) keep working.
+      expect((await me(other.accessToken)).status).toBe(200);
+      const again = await ssoLogin(mia);
+      expect((await me(again.accessToken)).status).toBe(200);
+    });
+
+    it('sign-out through /auth/oidc/logout rejects the old access token at once', async () => {
+      const session = await ssoLogin(person('mia', ['vibe-manager']));
+      const out = await app('/auth/oidc/logout?local=1', { bearer: session.accessToken });
+      expect(out.status).toBe(302);
+      expect((await app('/api/v1/auth/me', { bearer: session.accessToken })).status).toBe(401);
+    });
   });
 
   // -------------------------------------------------------------------------

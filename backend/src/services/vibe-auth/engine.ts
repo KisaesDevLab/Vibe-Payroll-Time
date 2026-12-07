@@ -122,11 +122,39 @@ async function sessionFor(
   if (!token) return null;
   try {
     const claims = verifyAccessToken(token);
-    const revoked = await getVibeAuth().isRevoked({ userId: claims.sub }, (claims.iat ?? 0) * 1000);
+    const revoked = await getVibeAuth().isRevoked(
+      { userId: claims.sub, ...(claims.sid ? { sid: claims.sid } : {}) },
+      (claims.iat ?? 0) * 1000,
+    );
     return revoked ? null : claims;
   } catch {
     return null;
   }
+}
+
+/**
+ * Revocation records for one session outlive the longest access token
+ * (ACCESS_TOKEN_TTL_SECONDS) comfortably; the package's own back-channel
+ * records use the same 24 hours.
+ */
+const SID_REVOKE_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Ends one single sign-on session everywhere it lives: the identity row,
+ * the refresh chain born from it, and — through the revocation list
+ * (D16), keyed by this product's own `sid` — the access token still in
+ * flight, which requireAuth then rejects on its next use instead of
+ * honouring it until it expires. Other sessions of the same person (other
+ * devices, a fresh sign-in) carry a different `sid` and live on.
+ */
+export async function endSsoSession(sid: string): Promise<void> {
+  await db('auth_sessions_oidc').where({ sid }).delete();
+  await db('refresh_tokens')
+    .where({ sso_sid: sid })
+    .whereNull('revoked_at')
+    .update({ revoked_at: db.fn.now() });
+  const now = new Date();
+  await pgStores.revocations.revoke({ sid }, now, new Date(now.getTime() + SID_REVOKE_TTL_MS));
 }
 
 export interface SsoTokens {
@@ -200,16 +228,11 @@ const sessions: SessionAdapter<Request, Response> = {
     });
   },
 
-  /** The client discards its tokens; server-side we drop the identity row
-   *  and the refresh chain that belongs to it. */
+  /** The client discards its tokens; server-side we end the session: the
+   *  identity row, its refresh chain and the access token itself. */
   async destroy(req: Request) {
     const s = await sessionFor(req);
-    if (!s?.sid) return;
-    await db('refresh_tokens')
-      .where({ sso_sid: s.sid })
-      .whereNull('revoked_at')
-      .update({ revoked_at: db.fn.now() });
-    await db('auth_sessions_oidc').where({ sid: s.sid }).delete();
+    if (s?.sid) await endSsoSession(s.sid);
   },
 
   async currentUserId(req: Request) {
@@ -294,6 +317,18 @@ const sessions: SessionAdapter<Request, Response> = {
       .delete()
       .returning<Array<{ sid: string; user_id: number }>>(['sid', 'user_id']);
 
+    // The package revokes the user and the IdP's `sid`, which never matches
+    // a token here (their `sid` is this product's own). Revoke each ended
+    // row's own `sid` too, so a sid-only logout kills its access tokens.
+    const now = new Date();
+    for (const r of rows) {
+      await pgStores.revocations.revoke(
+        { sid: r.sid },
+        now,
+        new Date(now.getTime() + SID_REVOKE_TTL_MS),
+      );
+    }
+
     // An OP session id alone (no subject, no user) is the package ending
     // what is still on an OP session the person has since left — after a
     // Test connection moved their session on (rebindIdentity). End only
@@ -364,6 +399,10 @@ function resolvePublicUrl(): string | undefined {
   return url?.replace(/\/+$/, '');
 }
 
+/** The package's stores on this product's tables. Module-level so
+ *  endSsoSession can reach the revocation list without the engine. */
+const pgStores = createPgStores({ query: pgQuery });
+
 let instance: VibeAuth | null = null;
 let spaPrefix = '';
 
@@ -378,7 +417,6 @@ export function getVibeAuth(): VibeAuth {
     spaPrefix = '';
   }
 
-  const pgStores = createPgStores({ query: pgQuery });
   instance = createVibeAuth({
     product: {
       slug: 'vibe-payroll',
