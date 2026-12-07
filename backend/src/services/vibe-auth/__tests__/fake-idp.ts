@@ -90,9 +90,17 @@ export class FakeIdp {
     await new Promise<void>((r) => this.server?.close(() => r()));
   }
 
+  /**
+   * The IdP's session generation. authentik answers `prompt=login` from a
+   * browser already signed in by replacing its session (a new `sid`) and
+   * posting back-channel logout for the old one; a test bumps this to do
+   * the same.
+   */
+  session = 0;
+
   /** The `sid` claim the IdP puts in this user's ID tokens. */
   get sid(): string {
-    return `sid-${this.user.sub}`;
+    return this.session === 0 ? `sid-${this.user.sub}` : `sid-${this.user.sub}-${this.session}`;
   }
 
   private async signIdToken(o: { nonce: string; accessToken: string }): Promise<string> {
