@@ -31,6 +31,7 @@
         "upstream": "vibe-payroll-api:4000"
       }
     ],
+    "logRedact": { "headers": ["X-Kiosk-Device-Token", "X-Kiosk-Employee-Session"] },
     "_doc": "Single sign-on engine routes go to the API tier one path at a time, NOT as /auth/*: the SPA owns /auth/magic and /auth/reset (magic-link and password-reset landing pages), and a blanket matcher would break every emailed link. See docs/sso.md."
   },
   "sso": {

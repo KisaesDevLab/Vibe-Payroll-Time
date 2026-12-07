@@ -19,6 +19,10 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   userinfo wait `VIBE_OIDC_TIMEOUT_MS` (default 15 s) and retry once when
   there was no answer, and a sign-in that still fails says it took too long
   instead of "token invalid". The kiosk is unchanged. See `docs/sso.md`.
+- **Appliance manifest:** `routing.logRedact.headers` lists
+  `X-Kiosk-Device-Token` and `X-Kiosk-Employee-Session`, so the appliance's
+  Caddy keeps the kiosk credentials out of its logs. This matches the
+  Vibe-Appliance copy (`console/manifests/vibe-payroll.json`).
 
 ## [1.8.2] - 2026-12-07
 
