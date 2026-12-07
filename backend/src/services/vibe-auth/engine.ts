@@ -47,8 +47,10 @@ import { assertSignInAllowed } from '../employee-login.js';
  *     session to create: an SSO login mints the same access + refresh pair
  *     POST /auth/login does (the access token additionally carries a `sid`
  *     claim) and hands both to the SPA on the FRAGMENT of the post-login
- *     redirect — `/login#sso_token=…&sso_refresh=…` — which never reaches a
- *     server or a log. The identity behind the session (issuer, subject,
+ *     redirect — `/firm#sso_token=…&sso_refresh=…`. The browser never sends
+ *     a fragment back, but the redirect's Location header carries it, so the
+ *     request log scrubs Location (and URL) queries and fragments
+ *     (config/logger.ts). The identity behind the session (issuer, subject,
  *     IdP session id, ID token) is parked in auth_sessions_oidc so logout
  *     and back-channel logout can find it.
  *   - Identity / settings / revocation stores on the package tables, the

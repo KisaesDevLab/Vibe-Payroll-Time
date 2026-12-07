@@ -6,7 +6,7 @@ import helmet from 'helmet';
 import { pinoHttp } from 'pino-http';
 import { API_PREFIX } from '@vibept/shared';
 import { env } from '../config/env.js';
-import { logger } from '../config/logger.js';
+import { httpLoggerOptions, logger } from '../config/logger.js';
 import { parseAllowedOrigins } from '../config/public-url.js';
 import {
   getVibeAuth,
@@ -51,16 +51,9 @@ export function createApp(): Express {
   );
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: true }));
-  app.use(
-    pinoHttp({
-      logger,
-      customLogLevel: (_req, res, err) => {
-        if (err || res.statusCode >= 500) return 'error';
-        if (res.statusCode >= 400) return 'warn';
-        return 'info';
-      },
-    }),
-  );
+  // Header credentials are redacted and URLs / Location scrubbed of their
+  // query and fragment (config/logger.ts).
+  app.use(pinoHttp(httpLoggerOptions(logger)));
 
   // Single sign-on (Vibe Auth). The engine claims only /auth/* — never
   // anything under /api — so the kiosk realm (/api/v1/kiosk/*, device

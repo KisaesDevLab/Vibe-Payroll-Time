@@ -58,8 +58,18 @@
 		reverse_proxy web:8080
 	}
 
+	# Credentials stay out of the access log: Caddy already redacts Cookie,
+	# Set-Cookie and Authorization; the filter drops the kiosk credential
+	# headers and the query / fragment of the URI and of Location (OIDC
+	# code + state, magic-link ?token=, the SSO hand-off's #sso_token=…).
 	log {
 		output stdout
-		format json
+		format filter {
+			wrap json
+			request>uri regexp ([?#]).*$ "${1}[REDACTED]"
+			request>headers>X-Kiosk-Device-Token delete
+			request>headers>X-Kiosk-Employee-Session delete
+			resp_headers>Location regexp ([?#]).*$ "${1}[REDACTED]"
+		}
 	}
 }
