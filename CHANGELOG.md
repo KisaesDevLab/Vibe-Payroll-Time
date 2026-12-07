@@ -7,6 +7,19 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **`@kisaesdevlab/vibe-auth` 1.0.6 → 1.0.28** (backend and frontend). Single
+  sign-on now binds each sign-in to the browser that started it (a short-lived
+  `vibe_auth_login_*` cookie on the callback path): the callback must be
+  opened in the same browser, on the same host, as the sign-in started. The
+  cookie's `Secure` flag follows `COOKIE_SECURE`. Settings → Authentication →
+  **Test connection** no longer signs out a SuperAdmin who signed in by SSO
+  when the identity provider replaces its session (`rebindIdentity`). Once the
+  appliance sets `VIBE_OIDC_CLIENT_ID`, the issuer, client ID/secret and (with
+  `VIBE_AUTH_MODE`) the mode are read-only on the settings page. Safer
+  `return_to` handling. See `docs/sso.md`.
+
 ## [1.8.0] - 2026-11-11
 
 ### Fixed
