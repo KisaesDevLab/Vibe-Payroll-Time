@@ -11,10 +11,11 @@ import { authStore } from './auth-store';
  * server cannot "log the browser in" by itself. A successful SSO login
  * ends with a redirect to
  *
- *     <base>/login#sso_token=<access>&sso_refresh=<refresh>
+ *     <base>/firm#sso_token=<access>&sso_refresh=<refresh>
  *
- * The pair rides the FRAGMENT because a fragment is never sent to a
- * server and never lands in an access log. They are the same two tokens
+ * The pair rides the FRAGMENT because the browser never sends a fragment
+ * back to a server. The redirect's Location header does carry it, so the
+ * API's request log and Caddy's access log scrub it. They are the same two tokens
  * POST /auth/login mints, so they are stored the same way; the access
  * token additionally carries a `sid` claim, which is how the app later
  * knows the session came from SSO.

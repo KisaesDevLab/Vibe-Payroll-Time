@@ -210,9 +210,12 @@ login ends with a redirect to
 <base>/firm#sso_token=<access>&sso_refresh=<refresh>
 ```
 
-The pair rides the URL **fragment**, which is never sent to a server or
-written to an access log; the SPA stores it and scrubs the URL before its
-first render. They are the same tokens a password login mints. The access
+The pair rides the URL **fragment**, which the browser never sends back to a
+server; the SPA stores it and scrubs the URL before its first render. The
+redirect's `Location` header does carry it, so the API's request log and the
+bundled Caddy access log write `Location` (and request URLs) without their
+query string or fragment, and redact cookies and the kiosk credential
+headers. They are the same tokens a password login mints. The access
 token additionally carries a `sid` claim (kept across refresh via
 `refresh_tokens.sso_sid`) tying it to a row in `auth_sessions_oidc`.
 
