@@ -106,9 +106,19 @@ function isTestStartNavigation(req: Request): boolean {
   return req.method === 'GET' && req.path === `${AUTH_PREFIX}/oidc/start` && req.query.test === '1';
 }
 
-async function sessionFor(req: Request): Promise<AccessTokenClaims | null> {
+/**
+ * The product session a request carries: its bearer, or — on the two
+ * navigations of the Test-connection popup only — the admin cookie (the
+ * start, and the callback where the package may rebind the session; see
+ * `rebindIdentity`).
+ */
+async function sessionFor(
+  req: Request,
+  opts: { adminCookie?: boolean } = {},
+): Promise<AccessTokenClaims | null> {
   const token =
-    bearerFrom(req) ?? (isTestStartNavigation(req) ? cookieFrom(req, SSO_ADMIN_COOKIE) : null);
+    bearerFrom(req) ??
+    (opts.adminCookie || isTestStartNavigation(req) ? cookieFrom(req, SSO_ADMIN_COOKIE) : null);
   if (!token) return null;
   try {
     const claims = verifyAccessToken(token);
@@ -225,6 +235,36 @@ const sessions: SessionAdapter<Request, Response> = {
   },
 
   /**
+   * Keep the admin's session across Settings → Test connection (package
+   * 1.0.21). The test signs in again with `prompt=login`; authentik answers
+   * by replacing its own session and posting back-channel logout for the
+   * old `sid`, which used to end the admin's product session. The package
+   * now holds that logout while the test runs and, when the test signed in
+   * as the same IdP account, calls this on the CALLBACK — a plain
+   * navigation with no bearer, so the session comes from the admin cookie
+   * (its Path covers `/auth/oidc/*`). The identity row moves to the new
+   * OP session; a later logout for the old `sid` then ends nothing here.
+   * Throwing (no session, or a row that is not this identity's) makes the
+   * package carry the held logout out, as before 1.0.21.
+   *
+   * No `markStepUp`: this product has no step-up gates, so
+   * `/auth/oidc/start?reauth=1` answers 409 `reauth_unsupported`.
+   */
+  async rebindIdentity(req: Request, _res: Response, identity: SessionIdentity) {
+    const s = await sessionFor(req, { adminCookie: true });
+    if (!s?.sid) throw new Error('no SSO session to rebind');
+    const moved = await db('auth_sessions_oidc')
+      .where({
+        sid: s.sid,
+        user_id: Number(s.sub),
+        issuer: identity.issuer,
+        subject: identity.subject,
+      })
+      .update({ oidc_sid: identity.sid ?? null, id_token: identity.idToken ?? null });
+    if (moved === 0) throw new Error('the session is not linked to this identity');
+  },
+
+  /**
    * Back-channel logout. The package puts the user on the revocation list
    * right after this, which kills every outstanding ACCESS token on its
    * next request; here we end what would mint new ones. All of the user's
@@ -252,7 +292,24 @@ const sessions: SessionAdapter<Request, Response> = {
         if (!any) b.whereRaw('false');
       })
       .delete()
-      .returning<Array<{ user_id: number }>>('user_id');
+      .returning<Array<{ sid: string; user_id: number }>>(['sid', 'user_id']);
+
+    // An OP session id alone (no subject, no user) is the package ending
+    // what is still on an OP session the person has since left — after a
+    // Test connection moved their session on (rebindIdentity). End only
+    // the refresh chains of the rows that were on it, not the person's.
+    if (!i.subject && !Number.isInteger(userId)) {
+      if (rows.length > 0) {
+        await db('refresh_tokens')
+          .whereIn(
+            'sso_sid',
+            rows.map((r) => r.sid),
+          )
+          .whereNull('revoked_at')
+          .update({ revoked_at: db.fn.now() });
+      }
+      return rows.length;
+    }
 
     const userIds = new Set(rows.map((r) => r.user_id));
     if (Number.isInteger(userId)) userIds.add(userId);
@@ -356,6 +413,13 @@ export function getVibeAuth(): VibeAuth {
     defaultReturnTo: `${spaPrefix}${FIRM_LOGIN_PATH}`,
     ...(publicUrl ? { publicUrl } : {}),
     trustProxy: true,
+    // The per-sign-in cookie (login CSRF binding, 1.0.28) follows the same
+    // COOKIE_SECURE switch as this product's own cookies: a LAN appliance
+    // is plain http and a Secure cookie would never come back.
+    loginCookieSecure: (req) => {
+      const raw = req.raw?.req as Request | undefined;
+      return raw ? cookieIsSecure(raw) : env.COOKIE_SECURE === true;
+    },
     syncRoles: true,
     logger: {
       info: (msg, meta) => logger.info(meta ?? {}, msg),
