@@ -7,6 +7,7 @@ import {
   decodeJwtClaims,
   isSsoSession,
   parseSsoFragment,
+  ssoStartErrorMessage,
   takeSsoHandoffError,
 } from '../sso';
 
@@ -14,6 +15,25 @@ const b64url = (o: unknown) =>
   btoa(JSON.stringify(o)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const fakeJwt = (claims: Record<string, unknown>) =>
   `${b64url({ alg: 'HS256' })}.${b64url(claims)}.sig`;
+
+describe('ssoStartErrorMessage', () => {
+  it('explains an unreachable identity provider', () => {
+    expect(ssoStartErrorMessage('?vibe_auth_error=idp_unreachable')).toMatch(
+      /could not be reached.*Try again in a minute/,
+    );
+  });
+
+  it('has a generic message for a code added later', () => {
+    expect(ssoStartErrorMessage('?vibe_auth_error=something_new')).toBe(
+      'Single sign-on could not start. Please try again.',
+    );
+  });
+
+  it('is null without the flag', () => {
+    expect(ssoStartErrorMessage('')).toBeNull();
+    expect(ssoStartErrorMessage('?returnTo=%2F')).toBeNull();
+  });
+});
 
 describe('parseSsoFragment', () => {
   it('reads both tokens off the fragment', () => {

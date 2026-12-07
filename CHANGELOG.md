@@ -7,6 +7,23 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **`@kisaesdevlab/vibe-auth` 1.0.28 → 1.0.30** (backend and frontend). When
+  the identity provider is down, **Sign in with …** on `/firm` no longer ends
+  on a 503 or a blank 502 page: the browser comes back to `/firm`, which says
+  single sign-on is unavailable right now (local sign-in stays open in
+  `both`). `/auth/status` now reports the IdP as unreachable while it is down,
+  instead of "reachable" for six hours after the last discovery. A slow IdP no
+  longer fails the sign-in at the callback: the token exchange, key fetch and
+  userinfo wait `VIBE_OIDC_TIMEOUT_MS` (default 15 s) and retry once when
+  there was no answer, and a sign-in that still fails says it took too long
+  instead of "token invalid". The kiosk is unchanged. See `docs/sso.md`.
+- **Appliance manifest:** `routing.logRedact.headers` lists
+  `X-Kiosk-Device-Token` and `X-Kiosk-Employee-Session`, so the appliance's
+  Caddy keeps the kiosk credentials out of its logs. This matches the
+  Vibe-Appliance copy (`console/manifests/vibe-payroll.json`).
+
 ## [1.8.2] - 2026-12-07
 
 ### Security

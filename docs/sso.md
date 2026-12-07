@@ -246,6 +246,21 @@ brings it back; the callback clears it. Consequences:
 - Anything that drives the flow without a browser (scripts, e2e tests) needs a
   cookie jar.
 
+**When the identity provider is down or slow** (vibe-auth 1.0.30). The engine
+probes the IdP's discovery document (2 s; a success is reused 30 s) on
+`/auth/status` and `/auth/oidc/start`, so `reachable` reflects the IdP now,
+not "discovered at some point". When it does not answer, `/auth/oidc/start`
+sends the browser back to `<prefix>/firm?vibe_auth_error=idp_unreachable`
+instead of a 503 page; the firm sign-in page shows "single sign-on is
+unavailable right now" once and drops the flag from the address bar. Nothing
+on `/firm` starts SSO by itself, so the flag cannot loop. Local sign-in stays
+open in `both`; in `oidc_only` the break-glass account uses `/login/local`.
+At the callback, the token exchange, JWKS and userinfo calls wait
+`VIBE_OIDC_TIMEOUT_MS` (default 15000) and are retried once when there was no
+answer; a sign-in that still fails shows "took too long … start sign-in again"
+(`idp_timeout` / `idp_unreachable`) instead of `token_invalid`. One
+`vibe.auth.idp.unreachable` audit event is written per outage.
+
 **Test connection keeps the admin signed in** (vibe-auth 1.0.21,
 `SessionAdapter.rebindIdentity`). The test signs in again with
 `prompt=login`; authentik replaces its session and posts back-channel logout
@@ -289,7 +304,8 @@ Written by the appliance at registration: `VIBE_OIDC_ISSUER`,
 Firm-controlled: `VIBE_AUTH_MODE` (`local`), `VIBE_OIDC_REQUIRE_MFA_AMR`
 (`false`; **recommended `true`** — the product has no MFA of its own, so the
 IdP's is the only second factor SSO sessions get), `VIBE_OIDC_ROLE_MAP`,
-`VIBE_OIDC_DEFAULT_ROLE`, `VIBE_OIDC_ALLOW_JIT` (`true`).
+`VIBE_OIDC_DEFAULT_ROLE`, `VIBE_OIDC_ALLOW_JIT` (`true`),
+`VIBE_OIDC_TIMEOUT_MS` (`15000`; how long the callback waits for the IdP).
 
 Env wins (vibe-auth 1.0.23/1.0.24): once `VIBE_OIDC_CLIENT_ID` is set, the
 issuer, internal base, client ID and secret come from env only (the settings
