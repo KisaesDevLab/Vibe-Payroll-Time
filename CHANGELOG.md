@@ -7,6 +7,20 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-07
+
+### Fixed
+
+- **Signing out of a single sign-on session ends it at once.** The session's
+  access token kept working for up to 15 minutes after sign-out; only an
+  identity-provider back-channel logout cut it off. `POST /auth/logout` and
+  `GET /auth/oidc/logout` now drop the identity row and refresh chain and put
+  the session's `sid` on the Vibe Auth revocation list, which `requireAuth`
+  checks, so its access tokens stop working immediately. A sid-only
+  back-channel logout now revokes them too. Only that session ends: other
+  devices and a fresh sign-in keep working. Password and magic-link sessions
+  and the kiosk are unchanged.
+
 ### Changed
 
 - **`@kisaesdevlab/vibe-auth` 1.0.6 → 1.0.28** (backend and frontend). Single
