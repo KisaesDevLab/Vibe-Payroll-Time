@@ -106,17 +106,55 @@ function isTestStartNavigation(req: Request): boolean {
   return req.method === 'GET' && req.path === `${AUTH_PREFIX}/oidc/start` && req.query.test === '1';
 }
 
-async function sessionFor(req: Request): Promise<AccessTokenClaims | null> {
+/**
+ * The product session a request carries: its bearer, or — on the two
+ * navigations of the Test-connection popup only — the admin cookie (the
+ * start, and the callback where the package may rebind the session; see
+ * `rebindIdentity`).
+ */
+async function sessionFor(
+  req: Request,
+  opts: { adminCookie?: boolean } = {},
+): Promise<AccessTokenClaims | null> {
   const token =
-    bearerFrom(req) ?? (isTestStartNavigation(req) ? cookieFrom(req, SSO_ADMIN_COOKIE) : null);
+    bearerFrom(req) ??
+    (opts.adminCookie || isTestStartNavigation(req) ? cookieFrom(req, SSO_ADMIN_COOKIE) : null);
   if (!token) return null;
   try {
     const claims = verifyAccessToken(token);
-    const revoked = await getVibeAuth().isRevoked({ userId: claims.sub }, (claims.iat ?? 0) * 1000);
+    const revoked = await getVibeAuth().isRevoked(
+      { userId: claims.sub, ...(claims.sid ? { sid: claims.sid } : {}) },
+      (claims.iat ?? 0) * 1000,
+    );
     return revoked ? null : claims;
   } catch {
     return null;
   }
+}
+
+/**
+ * Revocation records for one session outlive the longest access token
+ * (ACCESS_TOKEN_TTL_SECONDS) comfortably; the package's own back-channel
+ * records use the same 24 hours.
+ */
+const SID_REVOKE_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Ends one single sign-on session everywhere it lives: the identity row,
+ * the refresh chain born from it, and — through the revocation list
+ * (D16), keyed by this product's own `sid` — the access token still in
+ * flight, which requireAuth then rejects on its next use instead of
+ * honouring it until it expires. Other sessions of the same person (other
+ * devices, a fresh sign-in) carry a different `sid` and live on.
+ */
+export async function endSsoSession(sid: string): Promise<void> {
+  await db('auth_sessions_oidc').where({ sid }).delete();
+  await db('refresh_tokens')
+    .where({ sso_sid: sid })
+    .whereNull('revoked_at')
+    .update({ revoked_at: db.fn.now() });
+  const now = new Date();
+  await pgStores.revocations.revoke({ sid }, now, new Date(now.getTime() + SID_REVOKE_TTL_MS));
 }
 
 export interface SsoTokens {
@@ -190,16 +228,11 @@ const sessions: SessionAdapter<Request, Response> = {
     });
   },
 
-  /** The client discards its tokens; server-side we drop the identity row
-   *  and the refresh chain that belongs to it. */
+  /** The client discards its tokens; server-side we end the session: the
+   *  identity row, its refresh chain and the access token itself. */
   async destroy(req: Request) {
     const s = await sessionFor(req);
-    if (!s?.sid) return;
-    await db('refresh_tokens')
-      .where({ sso_sid: s.sid })
-      .whereNull('revoked_at')
-      .update({ revoked_at: db.fn.now() });
-    await db('auth_sessions_oidc').where({ sid: s.sid }).delete();
+    if (s?.sid) await endSsoSession(s.sid);
   },
 
   async currentUserId(req: Request) {
@@ -222,6 +255,36 @@ const sessions: SessionAdapter<Request, Response> = {
       ...(row.oidc_sid ? { sid: row.oidc_sid } : {}),
       ...(row.id_token ? { idToken: row.id_token } : {}),
     };
+  },
+
+  /**
+   * Keep the admin's session across Settings → Test connection (package
+   * 1.0.21). The test signs in again with `prompt=login`; authentik answers
+   * by replacing its own session and posting back-channel logout for the
+   * old `sid`, which used to end the admin's product session. The package
+   * now holds that logout while the test runs and, when the test signed in
+   * as the same IdP account, calls this on the CALLBACK — a plain
+   * navigation with no bearer, so the session comes from the admin cookie
+   * (its Path covers `/auth/oidc/*`). The identity row moves to the new
+   * OP session; a later logout for the old `sid` then ends nothing here.
+   * Throwing (no session, or a row that is not this identity's) makes the
+   * package carry the held logout out, as before 1.0.21.
+   *
+   * No `markStepUp`: this product has no step-up gates, so
+   * `/auth/oidc/start?reauth=1` answers 409 `reauth_unsupported`.
+   */
+  async rebindIdentity(req: Request, _res: Response, identity: SessionIdentity) {
+    const s = await sessionFor(req, { adminCookie: true });
+    if (!s?.sid) throw new Error('no SSO session to rebind');
+    const moved = await db('auth_sessions_oidc')
+      .where({
+        sid: s.sid,
+        user_id: Number(s.sub),
+        issuer: identity.issuer,
+        subject: identity.subject,
+      })
+      .update({ oidc_sid: identity.sid ?? null, id_token: identity.idToken ?? null });
+    if (moved === 0) throw new Error('the session is not linked to this identity');
   },
 
   /**
@@ -252,7 +315,36 @@ const sessions: SessionAdapter<Request, Response> = {
         if (!any) b.whereRaw('false');
       })
       .delete()
-      .returning<Array<{ user_id: number }>>('user_id');
+      .returning<Array<{ sid: string; user_id: number }>>(['sid', 'user_id']);
+
+    // The package revokes the user and the IdP's `sid`, which never matches
+    // a token here (their `sid` is this product's own). Revoke each ended
+    // row's own `sid` too, so a sid-only logout kills its access tokens.
+    const now = new Date();
+    for (const r of rows) {
+      await pgStores.revocations.revoke(
+        { sid: r.sid },
+        now,
+        new Date(now.getTime() + SID_REVOKE_TTL_MS),
+      );
+    }
+
+    // An OP session id alone (no subject, no user) is the package ending
+    // what is still on an OP session the person has since left — after a
+    // Test connection moved their session on (rebindIdentity). End only
+    // the refresh chains of the rows that were on it, not the person's.
+    if (!i.subject && !Number.isInteger(userId)) {
+      if (rows.length > 0) {
+        await db('refresh_tokens')
+          .whereIn(
+            'sso_sid',
+            rows.map((r) => r.sid),
+          )
+          .whereNull('revoked_at')
+          .update({ revoked_at: db.fn.now() });
+      }
+      return rows.length;
+    }
 
     const userIds = new Set(rows.map((r) => r.user_id));
     if (Number.isInteger(userId)) userIds.add(userId);
@@ -307,6 +399,10 @@ function resolvePublicUrl(): string | undefined {
   return url?.replace(/\/+$/, '');
 }
 
+/** The package's stores on this product's tables. Module-level so
+ *  endSsoSession can reach the revocation list without the engine. */
+const pgStores = createPgStores({ query: pgQuery });
+
 let instance: VibeAuth | null = null;
 let spaPrefix = '';
 
@@ -321,7 +417,6 @@ export function getVibeAuth(): VibeAuth {
     spaPrefix = '';
   }
 
-  const pgStores = createPgStores({ query: pgQuery });
   instance = createVibeAuth({
     product: {
       slug: 'vibe-payroll',
@@ -356,6 +451,13 @@ export function getVibeAuth(): VibeAuth {
     defaultReturnTo: `${spaPrefix}${FIRM_LOGIN_PATH}`,
     ...(publicUrl ? { publicUrl } : {}),
     trustProxy: true,
+    // The per-sign-in cookie (login CSRF binding, 1.0.28) follows the same
+    // COOKIE_SECURE switch as this product's own cookies: a LAN appliance
+    // is plain http and a Secure cookie would never come back.
+    loginCookieSecure: (req) => {
+      const raw = req.raw?.req as Request | undefined;
+      return raw ? cookieIsSecure(raw) : env.COOKIE_SECURE === true;
+    },
     syncRoles: true,
     logger: {
       info: (msg, meta) => logger.info(meta ?? {}, msg),

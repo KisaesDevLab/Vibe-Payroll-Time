@@ -223,6 +223,36 @@ token additionally carries a `sid` claim (kept across refresh via
   tokens and puts them on the revocation list; `requireAuth` checks the list
   on every request (one primary-key read), so outstanding access tokens die
   on their next use rather than after 15 minutes. A later sign-in is valid.
+  A logout naming only an OP session id (no subject) ends just the sessions
+  still on that OP session.
+
+**The sign-in cookie (vibe-auth 1.0.28, login CSRF).** The only cookie in an
+SSO sign-in: `/auth/oidc/start` sets `vibe_auth_login_<hash>` (random value,
+HttpOnly, SameSite=Lax, five minutes, `Path=<prefix>/auth/oidc/callback`),
+and the callback refuses with "This sign-in was not started in this browser"
+(`vibe.auth.login.failure`, reason `browser_mismatch`) unless the browser
+brings it back; the callback clears it. Consequences:
+
+- **Start and callback must be the same browser on the same host.** Someone
+  who opens the product at the LAN IP while the redirect URI is registered on
+  the hostname (or the reverse) is refused: use the address in
+  `VIBE_OIDC_PUBLIC_URL`.
+- Its `Secure` flag follows `COOKIE_SECURE` (`true` / `false` / `auto` =
+  "request is https"), the same switch as the product's other cookies, so a
+  plain-http LAN appliance keeps working.
+- Anything that drives the flow without a browser (scripts, e2e tests) needs a
+  cookie jar.
+
+**Test connection keeps the admin signed in** (vibe-auth 1.0.21,
+`SessionAdapter.rebindIdentity`). The test signs in again with
+`prompt=login`; authentik replaces its session and posts back-channel logout
+for the old one. The package holds that logout while the test runs; when the
+test signed in as the same account the admin's `auth_sessions_oidc` row moves
+to the new OP session (`vibe.auth.session.rebound`), otherwise the held
+logout is carried out. The callback is a plain navigation, so the session is
+found through the `vibept_sso_admin` cookie (Path `<prefix>/auth/oidc`).
+There is no `markStepUp`: the product has no step-up gates, so
+`start?reauth=1` answers 409 `reauth_unsupported`.
 
 ## Routing
 
@@ -258,6 +288,12 @@ Firm-controlled: `VIBE_AUTH_MODE` (`local`), `VIBE_OIDC_REQUIRE_MFA_AMR`
 IdP's is the only second factor SSO sessions get), `VIBE_OIDC_ROLE_MAP`,
 `VIBE_OIDC_DEFAULT_ROLE`, `VIBE_OIDC_ALLOW_JIT` (`true`).
 
+Env wins (vibe-auth 1.0.23/1.0.24): once `VIBE_OIDC_CLIENT_ID` is set, the
+issuer, internal base, client ID and secret come from env only (the settings
+page shows them read-only and a save drops them); with `VIBE_AUTH_MODE` set as
+well, the mode is read-only too (`sudo vibe identity mode vibe-payroll <mode>`
+on the appliance).
+
 A client secret saved in the settings page is stored AES-256-GCM-wrapped
 with `SECRETS_ENCRYPTION_KEY` (`services/crypto.ts`), never in the clear.
 
@@ -281,15 +317,18 @@ lives in the repo.
   `NODE_AUTH_TOKEN` from the environment).
 - **CI:** `GITHUB_TOKEN` with `packages: read`. The Vibe-Auth package must
   grant this repository access (package settings → Manage Actions access).
-- **Pinned exactly** (`"1.0.6"`, not a caret range) in both workspaces. The
-  package's publish job stamps every Vibe-Auth tag, so `^1.0.6` would pull
-  1.0.14 and client features nobody has reviewed here. Bump deliberately.
+- **Pinned exactly** (`"1.0.28"`, not a caret range) in both workspaces. The
+  package's publish job stamps every Vibe-Auth tag, so a caret range would
+  pull client features nobody has reviewed here. Bump deliberately.
+  `requireResolvedRole` (1.0.28) stays off: a user whose token maps to no
+  role keeps the role stored here.
 
 ## Audit
 
 Every SSO event lands in `auth_events` beside password and login-link
 events, under the package's names: `vibe.auth.login.success` / `.failure`,
 `.user.provisioned`, `.user.linked`, `.role.changed`, `.logout`,
+`.logout.held`, `.session.rebound`,
 `.mode.changed`, `.settings.changed`, `.breakglass.used` / `.rotated`,
 `.idp.unreachable`, `.mfa.enforcement.disabled`. They follow the table's
 365-day retention.

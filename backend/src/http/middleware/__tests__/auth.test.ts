@@ -47,6 +47,21 @@ describe('requireAuth', () => {
     expect(issuedAtMs).toBeLessThanOrEqual(Date.now());
   });
 
+  it('also asks about a single sign-on session by its sid, and exposes it on req.user', async () => {
+    const check = vi.fn().mockResolvedValue(false);
+    setRevocationCheck(check);
+    const sso = issueAccessToken(
+      { id: 7, email: 'someone@firm.test', roleGlobal: 'none' },
+      { authMethod: 'sso', sid: 'abc123' },
+    ).token;
+
+    const { req, err } = await run(`Bearer ${sso}`);
+
+    expect(err).toBeUndefined();
+    expect(check.mock.calls[0]![0]).toEqual({ userId: '7', sid: 'abc123' });
+    expect(req.user).toMatchObject({ id: 7, authMethod: 'sso', sid: 'abc123' });
+  });
+
   it('401s a revoked token and leaves req.user unset', async () => {
     setRevocationCheck(async () => true);
     const { req, err } = await run(`Bearer ${token()}`);

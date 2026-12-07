@@ -32,6 +32,7 @@ import {
 } from '../../services/tokens.js';
 import { assertSignInAllowed } from '../../services/employee-login.js';
 import { findUserById, healEmployeeLinksForUser } from '../../services/users.js';
+import { endSsoSession } from '../../services/vibe-auth/engine.js';
 import {
   assertLinkSignInAllowed,
   assertLocalLoginAllowed,
@@ -120,6 +121,10 @@ authRouter.post('/logout', authRateLimiter, requireAuth, async (req, res, next) 
     } else if (req.user) {
       await revokeAllForUser(req.user.id);
     }
+    // A single sign-on session is ended server-side too: its identity row,
+    // its refresh chain and — through the revocation list — this very
+    // access token, which would otherwise keep working until it expires.
+    if (req.user?.sid) await endSsoSession(req.user.sid);
 
     await recordAuthEvent({
       eventType: 'logout',

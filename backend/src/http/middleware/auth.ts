@@ -18,6 +18,9 @@ export interface AuthenticatedUser {
    *  flow, `magic_link` for passwordless sign-ins. Read by endpoints
    *  that tighten or loosen requirements based on factor strength. */
   authMethod: AuthMethod;
+  /** Single sign-on sessions only: the product's own session id (see
+   *  AccessTokenClaims.sid), which sign-out revokes. */
+  sid?: string;
 }
 
 declare module 'express-serve-static-core' {
@@ -30,14 +33,19 @@ declare module 'express-serve-static-core' {
  * Single sign-on revocation (Vibe Auth, D16). Access tokens are stateless,
  * so an identity-provider back-channel logout cannot delete a session — it
  * records "every token this user was issued up to NOW is dead" and this
- * check honours it. One primary-key read per authenticated request; a
+ * check honours it. A single sign-on session's own sign-out records the
+ * same for its `sid` alone, so its access token dies at once rather than
+ * in up to 15 minutes. One indexed read per authenticated request; a
  * fresh login (issued after the revocation moment) stays valid.
  *
  * Reached through a setter rather than an import so this middleware — and
  * every test that mounts it — does not drag in the SSO engine. app.ts wires
  * the real check; unset, nothing is ever revoked.
  */
-export type RevocationCheck = (key: { userId: string }, issuedAtMs: number) => Promise<boolean>;
+export type RevocationCheck = (
+  key: { userId: string; sid?: string },
+  issuedAtMs: number,
+) => Promise<boolean>;
 let revocationCheck: RevocationCheck | null = null;
 export function setRevocationCheck(check: RevocationCheck | null): void {
   revocationCheck = check;
@@ -57,7 +65,8 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
   let claims: AccessTokenClaims;
   try {
     claims = verifyAccessToken(header.slice('Bearer '.length).trim());
-    if (await revocationCheck?.({ userId: claims.sub }, (claims.iat ?? 0) * 1000)) {
+    const key = { userId: claims.sub, ...(claims.sid ? { sid: claims.sid } : {}) };
+    if (await revocationCheck?.(key, (claims.iat ?? 0) * 1000)) {
       return next(Unauthorized('Session has been signed out'));
     }
   } catch (err) {
@@ -71,6 +80,7 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
     // sessions don't silently gain the magic-link set-password
     // privilege during a rolling upgrade.
     authMethod: claims.authMethod ?? 'password',
+    ...(claims.sid ? { sid: claims.sid } : {}),
   };
   next();
 }

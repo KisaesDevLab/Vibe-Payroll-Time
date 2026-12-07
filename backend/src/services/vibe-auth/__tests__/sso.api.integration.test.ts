@@ -150,6 +150,50 @@ interface Res {
   location: string | null;
   text: string;
   json: unknown;
+  setCookies: string[];
+}
+
+/**
+ * A browser's cookie jar, as far as these flows need one. Since 1.0.28 the
+ * OIDC start sets a per-sign-in cookie that the callback requires (login
+ * CSRF), so every browser flow keeps one. Cookies are matched against the
+ * BROWSER-facing path (`/time/...`), before the ingress strips the prefix.
+ */
+class CookieJar {
+  private readonly cookies = new Map<string, { value: string; path: string }>();
+
+  store(setCookies: string[]): void {
+    for (const sc of setCookies) {
+      const [pair, ...attrs] = sc.split(';').map((p) => p.trim());
+      const eq = pair!.indexOf('=');
+      const name = pair!.slice(0, eq);
+      const value = pair!.slice(eq + 1);
+      let path = '/';
+      let maxAge: number | null = null;
+      for (const a of attrs) {
+        const [k, v = ''] = a.split('=');
+        if (k!.toLowerCase() === 'path') path = v;
+        if (k!.toLowerCase() === 'max-age') maxAge = Number(v);
+      }
+      if (maxAge !== null && maxAge <= 0) this.cookies.delete(name);
+      else this.cookies.set(name, { value, path });
+    }
+  }
+
+  /** The Cookie header a browser sends to this (browser-facing) URL. */
+  header(browserUrl: string): string | undefined {
+    const path = new URL(browserUrl, baseUrl).pathname;
+    const sent = [...this.cookies]
+      .filter(
+        ([, c]) => path === c.path || path.startsWith(c.path.endsWith('/') ? c.path : `${c.path}/`),
+      )
+      .map(([n, c]) => `${n}=${c.value}`);
+    return sent.length > 0 ? sent.join('; ') : undefined;
+  }
+
+  names(): string[] {
+    return [...this.cookies.keys()];
+  }
 }
 
 async function http(
@@ -160,10 +204,13 @@ async function http(
     kioskToken?: string;
     body?: unknown;
     form?: string;
+    cookie?: string;
+    headers?: Record<string, string>;
   } = {},
 ): Promise<Res> {
-  const headers: Record<string, string> = { 'x-forwarded-for': clientIp };
+  const headers: Record<string, string> = { 'x-forwarded-for': clientIp, ...opts.headers };
   if (opts.bearer) headers.authorization = `Bearer ${opts.bearer}`;
+  if (opts.cookie) headers.cookie = opts.cookie;
   if (opts.kioskToken) headers['x-kiosk-device-token'] = opts.kioskToken;
   if (opts.body !== undefined) headers['content-type'] = 'application/json';
   if (opts.form !== undefined) headers['content-type'] = 'application/x-www-form-urlencoded';
@@ -181,7 +228,13 @@ async function http(
   } catch {
     /* an HTML page */
   }
-  return { status: res.status, location: res.headers.get('location'), text, json };
+  return {
+    status: res.status,
+    location: res.headers.get('location'),
+    text,
+    json,
+    setCookies: res.headers.getSetCookie(),
+  };
 }
 
 const app = (path: string, opts?: Parameters<typeof http>[1]) => http(`${baseUrl}${path}`, opts);
@@ -193,17 +246,32 @@ function stripPrefix(browserUrl: string): string {
   return `${baseUrl}${u.pathname.slice(PREFIX.length)}${u.search}`;
 }
 
-/** Drive the whole browser flow; returns the last response of the chain. */
-async function ssoFlow(user: FakeIdpUser): Promise<Res> {
-  nextClient();
-  idp.user = user;
-  const start = await app(`/auth/oidc/start?return_to=${encodeURIComponent(`${PREFIX}/firm`)}`);
+/** The browser's half of a sign-in: open the start URL, follow it to the
+ *  IdP; returns the callback URL the IdP sends the browser to. */
+async function startSignIn(jar: CookieJar, startPath = '/auth/oidc/start'): Promise<string> {
+  const browserStart = `${PREFIX}${startPath}${startPath.includes('?') ? '&' : '?'}return_to=${encodeURIComponent(`${PREFIX}/firm`)}`;
+  const start = await http(stripPrefix(browserStart), { cookie: jar.header(browserStart) });
   expect(start.status).toBe(302);
+  jar.store(start.setCookies);
   const authorize = await http(start.location!);
   expect(authorize.status).toBe(302);
   // The IdP sends the browser to the REGISTERED redirect URI, prefix and all.
   expect(authorize.location!.startsWith(`${baseUrl}${PREFIX}/auth/oidc/callback?`)).toBe(true);
-  return http(stripPrefix(authorize.location!));
+  return authorize.location!;
+}
+
+/** Open the callback in a browser holding `jar` (none: a different browser). */
+async function finishSignIn(callbackUrl: string, jar: CookieJar | null): Promise<Res> {
+  const cb = await http(stripPrefix(callbackUrl), { cookie: jar?.header(callbackUrl) });
+  jar?.store(cb.setCookies);
+  return cb;
+}
+
+/** Drive the whole browser flow, in one browser; returns the callback's response. */
+async function ssoFlow(user: FakeIdpUser, jar = new CookieJar()): Promise<Res> {
+  nextClient();
+  idp.user = user;
+  return finishSignIn(await startSignIn(jar), jar);
 }
 
 async function ssoLogin(
@@ -321,6 +389,7 @@ describe.skipIf(!dbReachable)('single sign-on (Vibe Auth)', () => {
 
   beforeEach(async () => {
     nextClient();
+    idp.session = 0;
     await seed();
   });
 
@@ -551,6 +620,110 @@ describe.skipIf(!dbReachable)('single sign-on (Vibe Auth)', () => {
   });
 
   // -------------------------------------------------------------------------
+  describe('sign-in cookie (login CSRF, vibe-auth 1.0.28)', () => {
+    beforeEach(() => configure('both'));
+
+    const LOGIN_COOKIE = /^vibe_auth_login_[A-Za-z0-9_-]+=/;
+    const loginCookieOf = (setCookies: string[]) => setCookies.find((c) => LOGIN_COOKIE.test(c));
+    const failures = () =>
+      db('auth_events')
+        .where({ event_type: 'vibe.auth.login.failure' })
+        .pluck<Array<{ reason?: string }>>('metadata');
+
+    it('start sets a cookie scoped to the callback; the same browser signs in and spends it', async () => {
+      nextClient();
+      idp.user = person('mia', ['vibe-manager']);
+      const browser = `${PREFIX}/auth/oidc/start?return_to=${encodeURIComponent(`${PREFIX}/firm`)}`;
+      const start = await http(stripPrefix(browser));
+      expect(start.status).toBe(302);
+      const set = loginCookieOf(start.setCookies);
+      expect(set).toBeDefined();
+      // Path is the callback as the BROWSER sees it, /time prefix included;
+      // plain http here (COOKIE_SECURE=false), so no Secure flag.
+      expect(set).toMatch(/; Path=\/time\/auth\/oidc\/callback;/);
+      expect(set).toMatch(/; HttpOnly/);
+      expect(set).toMatch(/; SameSite=Lax/);
+      expect(set).not.toMatch(/; Secure/);
+
+      const jar = new CookieJar();
+      jar.store(start.setCookies);
+      // Not sent anywhere but the callback.
+      expect(jar.header(`${PREFIX}/api/v1/auth/me`)).toBeUndefined();
+      expect(jar.header(`${PREFIX}/auth/oidc/start`)).toBeUndefined();
+
+      const authorize = await http(start.location!);
+      const cb = await finishSignIn(authorize.location!, jar);
+      expect(cb.status).toBe(302);
+      expect(cb.location).toMatch(new RegExp(`^${PREFIX}/firm#sso_token=`));
+      // Spent: the callback clears it.
+      const cleared = loginCookieOf(cb.setCookies);
+      expect(cleared).toMatch(/; Max-Age=0;/);
+      expect(jar.names()).toEqual([]);
+      expect(await db('auth_sessions_oidc')).toHaveLength(1);
+    });
+
+    it('refuses a callback opened in a browser that did not start the sign-in', async () => {
+      const mia = person('mia', ['vibe-manager']);
+      nextClient();
+      idp.user = mia;
+      // An attacker starts a sign-in in their browser and hands the
+      // callback link (code + state) to the victim, who has no cookie.
+      const attacker = new CookieJar();
+      const lure = await startSignIn(attacker);
+      const victim = await finishSignIn(lure, null);
+      expect(victim.status).toBe(401);
+      expect(victim.text).toContain('not started in this browser');
+      expect(victim.location).toBeNull();
+      expect(victim.text).not.toContain('sso_token');
+
+      // Nor does a cookie from a different sign-in open it.
+      const other = new CookieJar();
+      await startSignIn(other);
+      const lure2 = await startSignIn(attacker);
+      const swapped = await finishSignIn(lure2, other);
+      expect(swapped.status).toBe(401);
+      expect(swapped.text).toContain('not started in this browser');
+
+      expect(await db('auth_sessions_oidc')).toHaveLength(0);
+      expect(await db('refresh_tokens')).toHaveLength(0);
+      expect((await failures()).filter((m) => m.reason === 'browser_mismatch')).toHaveLength(2);
+    });
+
+    it('a used callback cannot be replayed, even by the browser that started it', async () => {
+      nextClient();
+      idp.user = person('mia', ['vibe-manager']);
+      const jar = new CookieJar();
+      const callback = await startSignIn(jar);
+      const kept = jar.header(callback);
+      expect((await finishSignIn(callback, jar)).status).toBe(302);
+      const again = await http(stripPrefix(callback), { cookie: kept });
+      expect(again.status).toBe(400);
+      expect(await db('auth_sessions_oidc')).toHaveLength(1);
+    });
+
+    it("Secure follows the product's own COOKIE_SECURE switch", async () => {
+      const original = env.COOKIE_SECURE;
+      const startCookie = async (headers: Record<string, string> = {}) => {
+        nextClient();
+        const r = await app('/auth/oidc/start', { headers });
+        expect(r.status).toBe(302);
+        return loginCookieOf(r.setCookies)!;
+      };
+      try {
+        (env as { COOKIE_SECURE: typeof original }).COOKIE_SECURE = true;
+        expect(await startCookie()).toMatch(/; Secure$/);
+        (env as { COOKIE_SECURE: typeof original }).COOKIE_SECURE = 'auto';
+        expect(await startCookie()).not.toMatch(/; Secure/);
+        expect(await startCookie({ 'x-forwarded-proto': 'https' })).toMatch(/; Secure$/);
+        (env as { COOKIE_SECURE: typeof original }).COOKIE_SECURE = false;
+        expect(await startCookie({ 'x-forwarded-proto': 'https' })).not.toMatch(/; Secure/);
+      } finally {
+        (env as { COOKIE_SECURE: typeof original }).COOKIE_SECURE = original;
+      }
+    });
+  });
+
+  // -------------------------------------------------------------------------
   describe('an SSO-provisioned account has no local credential', () => {
     beforeEach(() => configure('both'));
 
@@ -614,6 +787,13 @@ describe.skipIf(!dbReachable)('single sign-on (Vibe Auth)', () => {
     });
 
     it('stores the client secret wrapped, never in the clear', async () => {
+      // A standalone install: no appliance-written client ID in env. With
+      // one, the package (1.0.23, D35) takes the connection from env only
+      // and drops a secret posted by the page.
+      delete process.env.VIBE_OIDC_CLIENT_ID;
+      delete process.env.VIBE_OIDC_CLIENT_SECRET;
+      _resetVibeAuth();
+      await startVibeAuth();
       const owner = issueAccessToken({
         id: superAdminId,
         email: 'owner@firm.test',
@@ -867,6 +1047,76 @@ describe.skipIf(!dbReachable)('single sign-on (Vibe Auth)', () => {
       expect((await app('/api/v1/auth/me', { bearer: mia.accessToken })).status).toBe(200);
     });
 
+    it('Test connection keeps the admin signed in when the IdP replaces its session', async () => {
+      const ada = person('ada', ['vibe-admin']);
+      const jar = new CookieJar();
+      const session = await (async () => {
+        const cb = await ssoFlow(ada, jar);
+        expect(cb.status).toBe(302);
+        const p = new URLSearchParams(cb.location!.split('#')[1]);
+        return { accessToken: p.get('sso_token')!, refreshToken: p.get('sso_refresh')! };
+      })();
+      const oldSid = idp.sid;
+      const me = () => app('/api/v1/auth/me', { bearer: session.accessToken });
+      expect((await me()).status).toBe(200);
+
+      // The settings page: POST (with the bearer), then the popup navigates
+      // to start?test=1 carrying only the admin cookie.
+      nextClient();
+      const test = await app('/auth/settings/test', {
+        method: 'POST',
+        bearer: session.accessToken,
+      });
+      expect(test.status).toBe(200);
+      jar.store(test.setCookies);
+      expect(jar.names()).toContain('vibept_sso_admin');
+      const callback = await startSignIn(jar, '/auth/oidc/start?test=1');
+
+      // authentik: a new session for the re-sign-in, and back-channel
+      // logout for the old one — BEFORE the browser reaches the callback.
+      await new Promise((r) => setTimeout(r, 1100));
+      const held = await app('/auth/oidc/backchannel', {
+        method: 'POST',
+        form: new URLSearchParams({
+          logout_token: await idp.logoutToken({ sub: ada.sub, sid: oldSid }),
+        }).toString(),
+      });
+      expect(held.status).toBe(200);
+      expect((await me()).status).toBe(200);
+      // (The fake IdP signs the ID token at the code exchange, so it
+      // carries the new session.)
+      idp.session = 1;
+
+      const result = await finishSignIn(callback, jar);
+      expect(result.status).toBe(200);
+      expect(result.text).toContain('Signed in as ada@firm.test');
+
+      // The session moved to the IdP's new session and lives on.
+      const rows = await db('auth_sessions_oidc').select('oidc_sid');
+      expect(rows).toEqual([{ oidc_sid: idp.sid }]);
+      expect((await me()).status).toBe(200);
+      const refreshed = await app('/api/v1/auth/refresh', {
+        method: 'POST',
+        body: { refreshToken: session.refreshToken },
+      });
+      expect(refreshed.status).toBe(200);
+      const events = await db('auth_events').pluck('event_type');
+      expect(events).toEqual(
+        expect.arrayContaining(['vibe.auth.logout.held', 'vibe.auth.session.rebound']),
+      );
+
+      // Signing out of the NEW IdP session still ends it.
+      await new Promise((r) => setTimeout(r, 1100));
+      await app('/auth/oidc/backchannel', {
+        method: 'POST',
+        form: new URLSearchParams({
+          logout_token: await idp.logoutToken({ sub: ada.sub, sid: idp.sid }),
+        }).toString(),
+      });
+      expect((await me()).status).toBe(401);
+      expect(await db('auth_sessions_oidc')).toHaveLength(0);
+    });
+
     it('rejects a forged logout token', async () => {
       const forged = jwt.sign({ sub: 'sub-mia', events: {} }, 'not-the-idp-key');
       const r = await app('/auth/oidc/backchannel', {
@@ -890,6 +1140,49 @@ describe.skipIf(!dbReachable)('single sign-on (Vibe Auth)', () => {
         body: { refreshToken: session.refreshToken },
       });
       expect(refresh.status).toBe(401);
+    });
+
+    // The access token is a stateless JWT; signing out must still kill it
+    // at once rather than leave it working until it expires (15 minutes).
+    it('sign-out (POST /auth/logout, as the SPA does) rejects the old access token at once', async () => {
+      const mia = person('mia', ['vibe-manager']);
+      const session = await ssoLogin(mia);
+      // Another device of the same person: a separate session.
+      const other = await ssoLogin(mia);
+      const me = (bearer: string) => app('/api/v1/auth/me', { bearer });
+      expect((await me(session.accessToken)).status).toBe(200);
+
+      const out = await app('/api/v1/auth/logout', {
+        method: 'POST',
+        bearer: session.accessToken,
+        body: { refreshToken: session.refreshToken },
+      });
+      expect(out.status).toBe(200);
+
+      expect((await me(session.accessToken)).status).toBe(401);
+      const refresh = await app('/api/v1/auth/refresh', {
+        method: 'POST',
+        body: { refreshToken: session.refreshToken },
+      });
+      expect(refresh.status).toBe(401);
+      // The SPA's follow-up GET /auth/oidc/logout?local=1 with the same
+      // token still lands on the sign-in page.
+      const sso = await app('/auth/oidc/logout?local=1', { bearer: session.accessToken });
+      expect(sso.status).toBe(302);
+      expect(sso.location).toBe(`${PREFIX}/firm`);
+
+      // Only that session ends: the other device and a fresh sign-in
+      // (in the same second) keep working.
+      expect((await me(other.accessToken)).status).toBe(200);
+      const again = await ssoLogin(mia);
+      expect((await me(again.accessToken)).status).toBe(200);
+    });
+
+    it('sign-out through /auth/oidc/logout rejects the old access token at once', async () => {
+      const session = await ssoLogin(person('mia', ['vibe-manager']));
+      const out = await app('/auth/oidc/logout?local=1', { bearer: session.accessToken });
+      expect(out.status).toBe(302);
+      expect((await app('/api/v1/auth/me', { bearer: session.accessToken })).status).toBe(401);
     });
   });
 
