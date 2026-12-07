@@ -7,6 +7,21 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-07
+
+### Security
+
+- **Tokens and cookies no longer reach the logs.** The API's request log
+  recorded every request and response header and the full URL. That
+  included the SSO hand-off redirect's `Location` (`#sso_token=…&sso_refresh=…`:
+  an access token and a 30-day refresh token), the `vibept_sso_admin` cookie
+  in `Set-Cookie` and `Cookie`, the OIDC callback's `code` and `state`, and
+  the kiosk `X-Kiosk-Device-Token` / `X-Kiosk-Employee-Session` headers. The bundled Caddy access log recorded
+  the same URLs and `Location`, plus magic-link and password-reset `?token=`
+  links. Both logs now redact those headers and write URLs and `Location`
+  without their query string or fragment. Log files written before this
+  release may still hold such values; delete or restrict them.
+
 ## [1.8.1] - 2026-12-07
 
 ### Fixed
